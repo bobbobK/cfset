@@ -5,11 +5,10 @@
 //                            비워두면 등록된 API_* 전부 순환. 값이 있으면 목록에 적힌 키만 순환에 사용됨
 //   MODELS          (Text)   사용할 모델명 (alias=real 형태 지원)
 //   UPSTREAM_MODE   (Text)   (선택) 기본 auto (Gemini 채팅은 네이티브, 도구 호출/비-Gemini는 openapi). 강제: native | openapi
+//   FAST_WINDOW_MS  (Text)   (선택) 비스트리밍 요청에서 200 keepalive로 전환하기 전 대기 한도 ms (기본 55000)
 
-const fakeChat = (msg) => JSON.stringify({
-  id: "proxy-error", object: "chat.completion",
-  choices: [{ index: 0, finish_reason: "stop",
-    message: { role: "assistant", content: msg } }],
+const jsonErrorBody = (message, code, type = "proxy_error") => JSON.stringify({
+  error: { message, ...(code ? { code } : {}), type },
 });
 
 const enc = new TextEncoder();
@@ -30,7 +29,8 @@ const ATTEMPT_TIMEOUT_MS = 300_000;   // 업스트림 첫 바이트(헤더 + 첫
 const RETRY_WINDOW_MS = 45_000;       // 429/5xx 재시도(백오프 포함) 허용 시간
 const TOKEN_TIMEOUT_MS = 15_000;
 const STREAM_IDLE_MS = 300_000;       // 스트림 도중 업스트림 무응답 한도
-const FAST_WINDOW_MS = 8_000;         // 이 시간 안에 결과가 나오면 정상 상태코드로 응답, 넘으면 200 + keepalive 로 전환
+const FAST_WINDOW_MS = 8_000;         // 스트리밍: 이 시간 안에 결과가 나오면 정상 상태코드로 응답, 넘으면 200 SSE + keepalive
+const NON_STREAM_FAST_WINDOW_MS = 55_000; // 비스트리밍: RETRY_WINDOW_MS(45s)를 넘긴 뒤에만 keepalive로 전환해 429를 진짜 HTTP 429로 반환
 const PING_MS = 5_000;                // 클라이언트 keepalive 간격
 const TOKEN_FAIL_COOLDOWN = 300_000;
 const AUTH_FAIL_COOLDOWN = 300_000;
@@ -71,8 +71,35 @@ const keyFailStreak = new Map();
 const hopCooldownUntil = new Map();
 const hopFailStreak = new Map();
 const noThoughtsModels = new Set();
-let lastGoodHop = "direct";
-let rrCursor = Math.floor(Math.random() * 1000);
+let lastGoodHop = null;
+let lastGoodKey = null;
+const rrCursor = 0;
+
+function fnv1a(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function affinityOffset(body, keyCount) {
+  if (!body || keyCount <= 1 || !Array.isArray(body.messages) || !body.messages.length) return rrCursor;
+  let sample = "";
+  for (const m of body.messages) {
+    if (!m || typeof m !== "object") continue;
+    const text = typeof m.content === "string"
+      ? m.content
+      : Array.isArray(m.content)
+        ? m.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("")
+        : "";
+    if (!text) continue;
+    sample += text.slice(0, 2048);
+    if (sample.length >= 2048 || (m.role !== "system" && m.role !== "developer")) break;
+  }
+  return sample ? fnv1a(sample.slice(0, 2048)) % keyCount : rrCursor;
+}
 
 const errMsg = (e) => (e && e.message) || String(e);
 const jsonError = (status, message) =>
@@ -178,13 +205,16 @@ function loadKeys(env) {
 }
 
 function loadHops(env) {
-  const hops = [{ name: "direct", binding: null }];
-  for (const name of Object.keys(env).filter((k) => k.startsWith("HOP_")).sort()) {
-    if (env[name] && typeof env[name].fetch === "function") {
-      hops.push({ name, binding: env[name] });
+  const disableHops = /^(1|true|yes|on)$/i.test(String(env.DISABLE_HOPS || "").trim());
+  const bound = [];
+  if (!disableHops) {
+    for (const name of Object.keys(env).filter((k) => k.startsWith("HOP_")).sort()) {
+      if (env[name] && typeof env[name].fetch === "function") {
+        bound.push({ name, binding: env[name] });
+      }
     }
   }
-  return hops;
+  return bound.length ? [...bound, { name: "direct", binding: null }] : [{ name: "direct", binding: null }];
 }
 
 function parseModels(env) {
@@ -278,7 +308,7 @@ async function collectOpenAISSE(body, ms) {
     try { o = JSON.parse(p); } catch { return; }
     if (o.error) { err = o; return; }
     if (!meta) meta = { id: o.id, created: o.created, model: o.model };
-    if (o.usage) usage = o.usage;
+    if (o.usage) usage = mergeUsage(usage, o.usage);
     for (const ch of o.choices || []) {
       const i = ch.index ?? 0;
       let c = choices.get(i);
@@ -340,6 +370,14 @@ const EFFORT_TO_BUDGET = {
   medium: 8192,
   high: 24576, xhigh: 24576, max: 24576, maximum: 24576,
 };
+
+function resolveThinkingLevel(bareModel, eff) {
+  if (!eff) return undefined;
+  if ((eff === "xhigh" || eff === "max" || eff === "maximum") && /gemini-4-(?:hydrogen|neon)(?=$|[^a-z0-9])/i.test(bareModel)) {
+    return "xhigh";
+  }
+  return EFFORT_TO_LEVEL[eff];
+}
 
 function canUseNative(body, bareModel, mode) {
   if (mode === "openapi") return false;
@@ -441,8 +479,9 @@ function buildNativePayload(body, bareModel, allowThoughts) {
   if (eff !== null) {
     if (/gemini-2\.5/i.test(bareModel)) {
       if (EFFORT_TO_BUDGET[eff]) tc.thinkingBudget = EFFORT_TO_BUDGET[eff];
-    } else if (EFFORT_TO_LEVEL[eff]) {
-      tc.thinkingLevel = EFFORT_TO_LEVEL[eff];
+    } else {
+      const level = resolveThinkingLevel(bareModel, eff);
+      if (level) tc.thinkingLevel = level;
     }
   }
   return { base, thought: { ...base, generationConfig: { ...g, thinkingConfig: tc } } };
@@ -458,11 +497,56 @@ const mapFinishReason = (r) => {
   return "stop";
 };
 
-const mapUsage = (u) => u ? {
-  prompt_tokens: u.promptTokenCount || 0,
-  completion_tokens: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0),
-  total_tokens: u.totalTokenCount || 0,
-} : undefined;
+const mapUsage = (u) => {
+  if (!u) return undefined;
+  const cached = u.cachedContentTokenCount || 0;
+  const thoughts = u.thoughtsTokenCount || 0;
+  return {
+    prompt_tokens: u.promptTokenCount || 0,
+    completion_tokens: (u.candidatesTokenCount || 0) + thoughts,
+    total_tokens: u.totalTokenCount || 0,
+    prompt_tokens_details: { cached_tokens: cached },
+    ...(thoughts ? { completion_tokens_details: { reasoning_tokens: thoughts } } : {}),
+  };
+};
+
+/** SSE 청크마다 usage가 여러 번 올 때 cached_tokens/reasoning_tokens가 0으로 덮어써지지 않도록 병합. */
+function mergeUsage(prev, next) {
+  if (!next) return prev;
+  if (!prev) return next;
+  const prompt_tokens = Math.max(prev.prompt_tokens || 0, next.prompt_tokens || 0);
+  const completion_tokens = Math.max(prev.completion_tokens || 0, next.completion_tokens || 0);
+  const total_tokens = Math.max(prev.total_tokens || 0, next.total_tokens || 0);
+  const cached = Math.max(
+    prev.prompt_tokens_details?.cached_tokens || 0,
+    next.prompt_tokens_details?.cached_tokens || 0,
+  );
+  const reasoning = Math.max(
+    prev.completion_tokens_details?.reasoning_tokens || 0,
+    next.completion_tokens_details?.reasoning_tokens || 0,
+  );
+  return {
+    ...prev,
+    ...next,
+    prompt_tokens,
+    completion_tokens,
+    total_tokens,
+    prompt_tokens_details: {
+      ...(prev.prompt_tokens_details || {}),
+      ...(next.prompt_tokens_details || {}),
+      cached_tokens: cached,
+    },
+    ...(reasoning || prev.completion_tokens_details || next.completion_tokens_details
+      ? {
+          completion_tokens_details: {
+            ...(prev.completion_tokens_details || {}),
+            ...(next.completion_tokens_details || {}),
+            ...(reasoning ? { reasoning_tokens: reasoning } : {}),
+          },
+        }
+      : {}),
+  };
+}
 
 function extractNativeChunk(j) {
   const c = j?.candidates?.[0];
@@ -534,7 +618,10 @@ async function pumpNative(body, write, model) {
     if (p.reasoning) await send({ reasoning_content: p.reasoning, reasoning: p.reasoning });
     if (p.content) await send({ content: p.content });
     if (p.finish) finish = p.finish;
-    if (p.usage) usage = p.usage;
+    if (p.usage) usage = mergeUsage(usage, p.usage);
+  }
+  if (usage) {
+    console.log(`usage mode=native prompt=${usage.prompt_tokens} cached=${usage.prompt_tokens_details?.cached_tokens || 0} completion=${usage.completion_tokens}`);
   }
   await send({}, finish || "stop", usage);
   await write(enc.encode("data: [DONE]\n\n"));
@@ -572,7 +659,10 @@ async function collectNativeSSE(body, ms, model) {
     content += p.content;
     reasoning += p.reasoning;
     if (p.finish) finish = p.finish;
-    if (p.usage) usage = p.usage;
+    if (p.usage) usage = mergeUsage(usage, p.usage);
+  }
+  if (usage) {
+    console.log(`usage mode=native-buffered prompt=${usage.prompt_tokens} cached=${usage.prompt_tokens_details?.cached_tokens || 0} completion=${usage.completion_tokens}`);
   }
   if (err && !content) return { error: err };
   const message = { role: "assistant", content };
@@ -610,8 +700,9 @@ function injectOpenAIThoughts(src, bareModel) {
     if (tc.thinking_level == null && tc.thinking_budget == null) {
       if (/gemini-2\.5/i.test(bareModel)) {
         if (EFFORT_TO_BUDGET[eff]) tc.thinking_budget = EFFORT_TO_BUDGET[eff];
-      } else if (EFFORT_TO_LEVEL[eff]) {
-        tc.thinking_level = EFFORT_TO_LEVEL[eff];
+      } else {
+        const level = resolveThinkingLevel(bareModel, eff);
+        if (level) tc.thinking_level = level;
       }
     }
   }
@@ -769,16 +860,18 @@ async function getToken(k, ctl) {
   return j.access_token;
 }
 
-function pickKey(keys, used) {
+function pickKey(keys, used, preferredName = null) {
   const now = Date.now();
   const n = keys.length;
-  const off = rrCursor++ % n;
+  const prefIdx = preferredName ? keys.findIndex((k) => k.name === preferredName) : -1;
+  const off = prefIdx >= 0 ? prefIdx : rrCursor % n;
   let best = null, bs = null;
   for (let i = 0; i < n; i++) {
     const k = keys[(off + i) % n];
     const until = cooldownUntil.get(k.name) || 0;
     const cooling = until > now;
-    const s = [cooling ? 1 : 0, used.get(k.name) || 0, cooling ? until : 0];
+    const affinity = preferredName && k.name === preferredName ? 0 : k.name === lastGoodKey ? 1 : 2;
+    const s = [cooling ? 1 : 0, used.get(k.name) || 0, affinity, cooling ? until : 0, i];
     if (!bs || lexLess(s, bs)) { best = k; bs = s; }
   }
   return best;
@@ -788,10 +881,11 @@ function pickHop(hops, hopUsed) {
   if (hops.length === 1) return hops[0];
   const now = Date.now();
   let best = null, bs = null;
-  for (const h of hops) {
+  for (let i = 0; i < hops.length; i++) {
+    const h = hops[i];
     const until = hopCooldownUntil.get(h.name) || 0;
     const cooling = until > now;
-    const s = [cooling ? 1 : 0, hopUsed.get(h.name) || 0, h.name === lastGoodHop ? 0 : 1, cooling ? until : 0, Math.random()];
+    const s = [cooling ? 1 : 0, hopUsed.get(h.name) || 0, i, cooling ? until : 0];
     if (!bs || lexLess(s, bs)) { best = h; bs = s; }
   }
   return best;
@@ -858,7 +952,7 @@ async function callVertex(keys, hops, buildUrl, method, bodyText, ctl) {
   for (let guard = 0; guard < MAX_TOTAL_ATTEMPTS * 3; guard++) {
     const live = alive();
     if (!live.length) break;
-    const k = pickKey(live, used);
+    const k = pickKey(live, used, ctl.preferredKeyName ?? null);
     const hop = pickHop(hops, hopUsed);
     bump(used, k.name);
 
@@ -917,6 +1011,7 @@ async function callVertex(keys, hops, buildUrl, method, bodyText, ctl) {
     if (r.ok) {
       cooldownUntil.delete(k.name);
       keyFailStreak.delete(k.name);
+      lastGoodKey = k.name;
       lastGoodHop = hop.name;
       hopFailStreak.delete(hop.name);
       hopCooldownUntil.delete(hop.name);
@@ -1003,12 +1098,15 @@ export default {
       const cooling = [...cooldownUntil.entries()]
         .filter(([, u]) => u > now)
         .map(([n, u]) => `${n}:${Math.ceil((u - now) / 1000)}s`);
+      const loaded = loadKeys(env);
       const out = [
         `worker_colo=${req.cf?.colo || "-"}`,
         `cf_placement=${req.headers.get("cf-placement") || "-"}`,
         `upstream_mode=${(env.UPSTREAM_MODE || "auto").trim().toLowerCase()}`,
         `retry_seconds=${retryWindowMs / 1000} timeout_seconds=${attemptTimeoutMs / 1000}`,
-        `last_good_hop=${lastGoodHop}`,
+        `hops=${hops.map((h) => h.name).join(",")}`,
+        `keys=${loaded.keys.map((k) => k.name).join(",") || "-"}`,
+        `last_good_hop=${lastGoodHop || "-"}`,
         `cooling_keys=${cooling.join(",") || "-"}`,
         "---",
         ...rows,
@@ -1095,6 +1193,12 @@ export default {
           body.stream = true;
           forceStream = true;
         }
+        if (isChat && body.stream) {
+          body.stream_options = {
+            ...(body.stream_options && typeof body.stream_options === "object" ? body.stream_options : {}),
+            include_usage: true,
+          };
+        }
 
         getPlain = once(() => JSON.stringify(body));
         if (isChat && allowThoughts) {
@@ -1112,7 +1216,20 @@ export default {
       ? (k) => `${base}/v1/projects/${k.cred.project_id}/locations/${location}/publishers/google/models/${encodeURIComponent(bareModel)}:streamGenerateContent?alt=sse`
       : (k) => `${base}/v1/projects/${k.cred.project_id}/locations/${location}/endpoints/openapi${path}`;
 
-    const ctl = { start: Date.now(), attempts: 0, subreq: 0, retryWindowMs, attemptTimeoutMs };
+    const rawFastWindow = String(env.FAST_WINDOW_MS ?? "").trim();
+    const parsedFastWindow = rawFastWindow === "" ? NaN : Number(rawFastWindow);
+    const nonStreamFastWindowMs = Number.isFinite(parsedFastWindow) && parsedFastWindow >= 1_000
+      ? Math.trunc(parsedFastWindow)
+      : NON_STREAM_FAST_WINDOW_MS;
+
+    const ctl = {
+      start: Date.now(),
+      attempts: 0,
+      subreq: 0,
+      retryWindowMs,
+      attemptTimeoutMs,
+      preferredKeyName: keys[affinityOffset(body, keys.length)]?.name ?? null,
+    };
 
     const report = async (out) => {
       console.log(`mode=${modeLabel} hop=${out.hop} key=${out.name} project=${keys.find((k) => k.name === out.name)?.cred.project_id} status=${out.res.status} attempts=${ctl.attempts} ms=${Date.now() - ctl.start} tried=${out.tried.join(",") || "-"}`);
@@ -1194,6 +1311,7 @@ export default {
       const { res } = out;
       let status = res.status;
       let text;
+      const retryAfter = res.headers.get("retry-after");
       if (forceStream && res.ok) {
         const agg = useNative
           ? await collectNativeSSE(res.body, STREAM_IDLE_MS, askedModel || bareModel)
@@ -1212,11 +1330,11 @@ export default {
       if (!useNative && out.thoughts && status >= 200 && status < 300) {
         text = rewriteJson(text, marker);
       }
-      return { ...out, status, text };
+      return { ...out, status, text, retryAfter };
     };
 
     const settled = run().then((r) => ({ r }), (e) => ({ e }));
-    const fast = await raceWindow(settled, FAST_WINDOW_MS);
+    const fast = await raceWindow(settled, nonStreamFastWindowMs);
     if (fast) {
       if (fast.e) return jsonError(502, errMsg(fast.e));
       const h = new Headers({
@@ -1226,6 +1344,7 @@ export default {
         "x-proxy-hop": fast.r.hop,
         "x-proxy-mode": modeLabel,
       });
+      if (fast.r.retryAfter) h.set("retry-after", fast.r.retryAfter);
       if (fast.r.tried.length) h.set("x-proxy-tried", fast.r.tried.join(","));
       return new Response(fast.r.text, { status: fast.r.status, headers: h });
     }
@@ -1240,16 +1359,20 @@ export default {
       try {
         const s = await settled;
         if (s.e) {
-          out = fakeChat("[proxy error] " + errMsg(s.e));
+          out = jsonErrorBody("[proxy error] " + errMsg(s.e), 502);
         } else {
           out = s.r.text;
           const ok = s.r.status >= 200 && s.r.status < 300;
           if (!ok || !/"choices"\s*:\s*\[\s*\{/.test(out)) {
-            out = fakeChat(`[upstream ${s.r.status}] tried=${s.r.tried.join(",")}\n${s.r.text.slice(0, 800)}`);
+            out = jsonErrorBody(
+              upstreamMsg(s.r.status, s.r.text, s.r.tried),
+              s.r.status,
+              s.r.status === 429 ? "rate_limit_error" : "upstream_error",
+            );
           }
         }
       } catch (e) {
-        out = fakeChat("[proxy error] " + errMsg(e));
+        out = jsonErrorBody("[proxy error] " + errMsg(e), 502);
       }
       clearInterval(ping);
       await w.write(enc.encode(out)).catch(() => {});
