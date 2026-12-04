@@ -929,6 +929,8 @@ async function callVertex(keys, hops, buildUrl, method, bodyText, ctl) {
   let fails = 0;
   let timeouts = 0;
   let lastErr = null;
+  let stickyHop = null;
+  let retriedDirect429 = false;
 
   const planNext = ({ retryAfterMs = 0, immediate = false, hopIssue = false } = {}) => {
     if (ctl.attempts >= MAX_TOTAL_ATTEMPTS || ctl.subreq >= MAX_SUBREQUESTS) return null;
@@ -954,7 +956,8 @@ async function callVertex(keys, hops, buildUrl, method, bodyText, ctl) {
     const live = alive();
     if (!live.length) break;
     const k = pickKey(live, used, ctl.preferredKeyName ?? null);
-    const hop = pickHop(hops, hopUsed);
+    const hop = stickyHop || pickHop(hops, hopUsed);
+    stickyHop = null;
     bump(used, k.name);
 
     let token;
@@ -1045,7 +1048,12 @@ async function callVertex(keys, hops, buildUrl, method, bodyText, ctl) {
         keyFailStreak.set(k.name, streak);
         const cd = Math.max(retryAfterMs, Math.min(KEY_429_MAX, KEY_429_BASE * 2 ** (streak - 1)));
         cooldownUntil.set(k.name, Date.now() + Math.min(cd, MAX_RETRY_AFTER_MS));
-        if (multiHop) coolHop(hop.name, 429);
+        if (multiHop && !retriedDirect429 && hop.name === "direct") {
+          retriedDirect429 = true;
+          stickyHop = hop;
+        } else if (multiHop) {
+          coolHop(hop.name, 429);
+        }
         d = planNext({ retryAfterMs });
       } else {
         cooldownUntil.set(k.name, Date.now() + Math.max(TRANSIENT_COOLDOWN, retryAfterMs));
