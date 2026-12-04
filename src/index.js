@@ -47,7 +47,7 @@ const MAX_SUBREQUESTS = 45;           // 무료 플랜 서브리퀘스트 50개 
 const MAX_TIMEOUT_RETRIES = 1;
 const MAX_STOP = 5;
 const HOP_COOLDOWN_STEPS = [20_000, 120_000, 600_000];
-const HOP_429_COOLDOWN = 10_000;
+const HOP_429_COOLDOWN = 100_000;
 const RETRYABLE = new Set([408, 429, 500, 502, 503, 504]);
 const PING = enc.encode(": keepalive\n\n");
 
@@ -214,7 +214,7 @@ function loadHops(env) {
       }
     }
   }
-  return bound.length ? [...bound, { name: "direct", binding: null }] : [{ name: "direct", binding: null }];
+    return bound.length ? [{ name: "direct", binding: null }, ...bound] : [{ name: "direct", binding: null }];
 }
 
 function parseModels(env) {
@@ -885,7 +885,8 @@ function pickHop(hops, hopUsed) {
     const h = hops[i];
     const until = hopCooldownUntil.get(h.name) || 0;
     const cooling = until > now;
-    const s = [cooling ? 1 : 0, hopUsed.get(h.name) || 0, i, cooling ? until : 0];
+    const affinity = lastGoodHop && h.name === lastGoodHop ? 0 : 1;
+    const s = [cooling ? 1 : 0, hopUsed.get(h.name) || 0, affinity, i, cooling ? until : 0];
     if (!bs || lexLess(s, bs)) { best = h; bs = s; }
   }
   return best;
